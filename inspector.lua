@@ -12,11 +12,11 @@ local CoreGui = getServiceSafe("CoreGui")
 local UserInputService = getServiceSafe("UserInputService")
 local HttpService = getServiceSafe("HttpService")
 
-local APP_TAG = "LogicLifecycleAuditor_v1_0"
+local APP_TAG = "PreOpen_HardCut_Lab_v3_0"
 local GUARD_KEY = "__StandaloneGuard_" .. APP_TAG
-local STATE_FILE = "LogicAuditor_v1_0_State.json"
-local LOG_FILE = "LogicAuditor_v1_0_Logs.txt"
-local RUNNER_FILE = "LogicAuditor_v1_0_Runner.lua"
+local STATE_FILE = "PreOpenLab_v3_0_State.json"
+local LOG_FILE = "PreOpenLab_v3_0_Logs.txt"
+local RUNNER_FILE = "PreOpenLab_v3_0_Runner.lua"
 
 local connections = {}
 local destroyed = false
@@ -35,15 +35,19 @@ local C = {
 	btn = Color3.fromRGB(42, 48, 62),
 }
 
-local CUT_MODES = { "AUTO_KICK", "AUTO_TP", "DOUBLE_TP_RACE", "MANUAL_CONFIRM" }
+local PRE_OPEN_PROFILES = {
+	"BASELINE_SNAPSHOT",
+	"REOPEN_SYNC_CHECK",
+	"PRE_ROLL_LOCK_CHECK",
+	"MULTI_CYCLE_AUDIT",
+}
 
 local state = {
-	rollbackActive = false,
+	armed = false,
 	autoLoadOnTp = true,
 	loadDelaySec = 3,
-	cutMode = "AUTO_KICK",
-	targetTraitsRaw = "Unique, Golden, Divine, Celestial",
-	cutTriggered = false,
+	preOpenProfile = "BASELINE_SNAPSHOT",
+	fixedExitMode = "INSTANT_KICK",
 	unitName = "Unknown",
 	liveTrait = "N/A",
 	tok1x = "Unknown",
@@ -51,23 +55,14 @@ local state = {
 	guiOpen = false,
 	openCount = 0,
 	lastOpenAt = 0,
-	preOpenSnapshot = nil,
-	armedEntity = nil,
-	rollCountSinceArm = 0,
-	lastRollClock = nil,
-	lastCutLatencySec = nil,
-	lastTraitEventClock = nil,
-	lastTokenEventClock = nil,
+	preOpenSnap = nil,
+	armedSnap = nil,
+	rollCount = 0,
 	pendingConfirm = false,
+	cutFired = false,
 	alerts = 0,
-	pathStatus = "Checking...",
-	verdict = "v1.0 Ready: Conditional logic & lifecycle auditor.",
-	hypotheses = {
-		H1_PreOpen_Open = "CONDITIONAL: Waiting pre-open/open stability check.",
-		H2_InstantCut_Commit = "CONDITIONAL: Needs 0ms auto-cut + return cycle.",
-		H3_S2C_Order_Sync = "CONDITIONAL: Waiting S2C_TRAIT & S2C_TOKEN pair.",
-		H4_PostReturn_Clean = "CONDITIONAL: Waiting post-return audit.",
-	},
+	pathMap = "Scanning...",
+	verdict = "v3.0 Ready: Fixed instant-exit confirm + pre-open entity tracker.",
 	logs = {},
 }
 
@@ -187,27 +182,25 @@ local function addLog(tag, msg)
 	pcall(appendTextSafe, LOG_FILE, line)
 end
 
-local function persistStateNow()
+local function persistState()
 	writeJsonSafe(STATE_FILE, {
-		rollbackActive = state.rollbackActive,
+		armed = state.armed,
 		autoLoadOnTp = state.autoLoadOnTp,
 		loadDelaySec = state.loadDelaySec,
-		cutMode = state.cutMode,
-		targetTraitsRaw = state.targetTraitsRaw,
+		preOpenProfile = state.preOpenProfile,
+		fixedExitMode = state.fixedExitMode,
 		unitName = state.unitName,
 		openCount = state.openCount,
-		preOpenSnapshot = state.preOpenSnapshot,
-		armedEntity = state.armedEntity,
-		rollCountSinceArm = state.rollCountSinceArm,
-		lastCutLatencySec = state.lastCutLatencySec,
+		preOpenSnap = state.preOpenSnap,
+		armedSnap = state.armedSnap,
+		rollCount = state.rollCount,
 		pendingConfirm = state.pendingConfirm,
 		alerts = state.alerts,
 		verdict = state.verdict,
-		hypotheses = state.hypotheses,
 	})
 end
 
-local function ensureRunnerFileSaved()
+local function ensureRunnerFile()
 	local existing = readTextSafe(RUNNER_FILE)
 	if existing and #existing > 200 then
 		return true
@@ -224,16 +217,15 @@ local function ensureRunnerFileSaved()
 	return false
 end
 
-local function armAutoLoadQueue()
+local function armAutoLoad()
 	if not state.autoLoadOnTp then
 		return false, "AutoLoad OFF"
 	end
-	ensureRunnerFileSaved()
+	ensureRunnerFile()
 	local queueFn = findExecutorFn("queue_on_teleport") or findExecutorFn("queueonteleport")
 	if type(queueFn) ~= "function" then
 		return false, "queue_on_teleport unavailable"
 	end
-
 	local delayVal = tonumber(state.loadDelaySec) or 3
 	local stub = string.format([[
 if not game:IsLoaded() then game.Loaded:Wait() end
@@ -263,20 +255,6 @@ end
 	return false, tostring(errQ)
 end
 
-local function isDesiredTrait(traitName)
-	local current = string.lower(tostring(traitName or ""))
-	if current == "" or current == "n/a" or current == "no trait" then
-		return false
-	end
-	for item in string.gmatch(tostring(state.targetTraitsRaw or ""), "[^,]+") do
-		local cleaned = string.lower(string.match(item, "^%s*(.-)%s*$") or "")
-		if cleaned ~= "" and string.find(current, cleaned, 1, true) then
-			return true
-		end
-	end
-	return false
-end
-
 local function readRatioFromSlot(slot)
 	if not slot then
 		return nil
@@ -292,7 +270,7 @@ local function readRatioFromSlot(slot)
 	return nil
 end
 
-local function scanPathsAndEntity()
+local function resolvePathsAndEntities()
 	local lp = Players and Players.LocalPlayer
 	local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
 	local tr = pg and pg:FindFirstChild("TraitReroll")
@@ -311,13 +289,19 @@ local function scanPathsAndEntity()
 	local tok5xSlot = grid and grid:FindFirstChild("UseItemFrame")
 		and grid.UseItemFrame:FindFirstChild("star_remnant_limited")
 
-	state.pathStatus = string.format(
-		"TR:%s | Name:%s | Trait:%s | 1x:%s | 5x:%s",
+	local ep = ReplicatedStorage and ReplicatedStorage:FindFirstChild("endpoints")
+	local s2c = ep and ep:FindFirstChild("server_to_client")
+	local c2s = ep and ep:FindFirstChild("client_to_server")
+
+	state.pathMap = string.format(
+		"TR:%s|Name:%s|Trait:%s|1x:%s|5x:%s|S2C:%s|C2S:%s",
 		tr and "OK" or "NO",
 		unitNameLbl and "OK" or "NO",
 		traitLbl and "OK" or "NO",
 		tok1xSlot and "OK" or "NO",
-		tok5xSlot and "OK" or "NO"
+		tok5xSlot and "OK" or "NO",
+		s2c and "OK" or "NO",
+		c2s and "OK" or "NO"
 	)
 
 	if not tr then
@@ -346,206 +330,109 @@ local function scanPathsAndEntity()
 	end
 end
 
-local function evaluateH1(stageTag)
-	local settled = state.guiOpen
-		and state.unitName ~= "Unknown"
-		and state.liveTrait ~= "N/A"
-		and state.liveTrait ~= "No Trait"
-		and state.tok1x ~= "Unknown"
-		and state.tok5x ~= "Unknown"
-	local rapidReopen = (state.openCount > 1) and ((os.clock() - state.lastOpenAt) < 1.5)
-
-	if settled and not rapidReopen then
-		state.hypotheses.H1_PreOpen_Open = string.format(
-			"PASS [%s]: Open=%s (#%d), settled [%s | 1x:%s | 5x:%s].",
-			stageTag, tostring(state.guiOpen), state.openCount, state.liveTrait, state.tok1x, state.tok5x
-		)
-		return true
-	end
-
-	local reason = {}
-	if not state.guiOpen then reason[#reason + 1] = "closed" end
-	if rapidReopen then reason[#reason + 1] = "rapid_reopen(<1.5s)" end
-	if not settled then reason[#reason + 1] = "unsettled_fields" end
-
-	state.hypotheses.H1_PreOpen_Open = string.format(
-		"CONDITIONAL [%s]: %s.",
-		stageTag, table.concat(reason, ",")
-	)
-	return false
-end
-
-local function evaluateH3Pair()
-	if state.lastTraitEventClock and state.lastTokenEventClock then
-		local deltaMs = math.abs(state.lastTokenEventClock - state.lastTraitEventClock) * 1000
-		local orderStr = (state.lastTokenEventClock <= state.lastTraitEventClock) and "TOKEN_BEFORE_OR_WITH_TRAIT" or "TRAIT_BEFORE_TOKEN"
-		state.hypotheses.H3_S2C_Order_Sync = string.format(
-			"EVIDENCE: %s (dt=%.1fms).",
-			orderStr, deltaMs
-		)
-	end
-end
-
-local function inspectEntityTransparency(stageTag)
-	pcall(scanPathsAndEntity)
-	local warnings = {}
-	local h1Ok = evaluateH1(stageTag)
-
-	if not state.guiOpen then
-		warnings[#warnings + 1] = "TraitReroll closed/hidden"
-	end
-	if state.openCount > 1 and (os.clock() - state.lastOpenAt) < 1.5 then
-		warnings[#warnings + 1] = "Rapid re-open (<1.5s)"
-	end
-	if state.unitName == "Unknown" or state.liveTrait == "N/A" or state.liveTrait == "No Trait" then
-		warnings[#warnings + 1] = "Unit/Trait not settled"
-	end
-	if state.tok1x == "Unknown" then
-		warnings[#warnings + 1] = "1x counter not read"
-	end
-	if state.tok5x == "Unknown" then
-		warnings[#warnings + 1] = "5x counter not read"
-	end
-	if not state.rollbackActive and state.rollCountSinceArm > 0 then
-		warnings[#warnings + 1] = "Rolls while Rollback OFF"
-	end
-
-	if #warnings > 0 then
-		state.alerts += #warnings
-		addLog("INSPECT_WARN", string.format("[%s] %s", stageTag, table.concat(warnings, " | ")))
-		return false
-	end
-
-	addLog(
-		"INSPECT_OK",
-		string.format(
-			"[%s] H1=%s | Open=%s (#%d) | Unit=%s | Trait=%s | 1x=%s | 5x=%s | Rolls=%d",
-			stageTag,
-			h1Ok and "PASS" or "COND",
-			tostring(state.guiOpen),
-			state.openCount,
-			tostring(state.unitName),
-			tostring(state.liveTrait),
-			tostring(state.tok1x),
-			tostring(state.tok5x),
-			state.rollCountSinceArm
-		)
-	)
-	return true
+local function makeEntitySnapshot(stageTag)
+	pcall(resolvePathsAndEntities)
+	return {
+		stage = stageTag,
+		profile = state.preOpenProfile,
+		open = state.guiOpen,
+		openCycle = state.openCount,
+		unitName = tostring(state.unitName),
+		trait = tostring(state.liveTrait),
+		tok1x = tostring(state.tok1x),
+		tok5x = tostring(state.tok5x),
+		ts = os.time(),
+	}
 end
 
 local function refreshUI()
 	if destroyed or not ui.main then
 		return
 	end
-	pcall(scanPathsAndEntity)
+	pcall(resolvePathsAndEntities)
 	pcall(function()
 		ui.statusLabel.Text = string.format(
-			"Auditor v1.0 | Active:%s | Mode:%s | Rolls:%d | Alerts:%d",
-			state.rollbackActive and "ON" or "OFF",
-			state.cutMode,
-			state.rollCountSinceArm,
+			"Lab v3.0 | Armed:%s | Profile:%s | Exit:%s | Rolls:%d | Alerts:%d",
+			state.armed and "ON" or "OFF",
+			state.preOpenProfile,
+			state.fixedExitMode,
+			state.rollCount,
 			state.alerts
 		)
 
-		local baseStr = "None"
-		if state.armedEntity then
-			baseStr = string.format(
-				"%s | 1x:%s | 5x:%s | Open#%d",
-				tostring(state.armedEntity.trait),
-				tostring(state.armedEntity.tok1x),
-				tostring(state.armedEntity.tok5x),
-				tonumber(state.armedEntity.openCycle) or 0
-			)
-		end
+		local preStr = state.preOpenSnap
+			and string.format("%s | 1x:%s | 5x:%s | Open:%s", tostring(state.preOpenSnap.trait), tostring(state.preOpenSnap.tok1x), tostring(state.preOpenSnap.tok5x), tostring(state.preOpenSnap.open))
+			or "None"
+
+		local armStr = state.armedSnap
+			and string.format("%s | 1x:%s | 5x:%s", tostring(state.armedSnap.trait), tostring(state.armedSnap.tok1x), tostring(state.armedSnap.tok5x))
+			or "None"
 
 		ui.boardBox.Text = table.concat({
-			string.format("Unit: %s | Paths: %s", tostring(state.unitName), state.pathStatus),
-			string.format("Now: [%s | 1x:%s | 5x:%s]  ||  Armed: [%s]", tostring(state.liveTrait), tostring(state.tok1x), tostring(state.tok5x), baseStr),
-			string.format("%s | %s", state.verdict, state.hypotheses.H2_InstantCut_Commit),
+			string.format("Unit: %s | %s", tostring(state.unitName), state.pathMap),
+			string.format("Now: [%s | 1x:%s | 5x:%s] | PreOpen: [%s]", tostring(state.liveTrait), tostring(state.tok1x), tostring(state.tok5x), preStr),
+			string.format("Armed: [%s] | %s", armStr, state.verdict),
 		}, "\n")
 
-		ui.activateBtn.Text = state.rollbackActive and "1. Rollback: ACTIVE" or "1. Activate Rollback"
-		ui.activateBtn.BackgroundColor3 = state.rollbackActive and C.warn or C.accent
-		ui.modeBtn.Text = "Mode: " .. state.cutMode
+		ui.armBtn.Text = state.armed and "1. Armed: ON" or "1. Capture Pre/Arm"
+		ui.armBtn.BackgroundColor3 = state.armed and C.warn or C.accent
+		ui.profileBtn.Text = "PreOpen: " .. state.preOpenProfile
 		ui.autoLoadBtn.Text = state.autoLoadOnTp and "Auto-Load: ON" or "Auto-Load: OFF"
 		ui.autoLoadBtn.BackgroundColor3 = state.autoLoadOnTp and C.good or C.btn
 		ui.delayBtn.Text = string.format("LoadWait:%ds", state.loadDelaySec)
 
-		local hLines = {
-			"--- CONDITIONAL LOGIC & LIFECYCLE MATRIX ---",
-			"[H1 PreOpen/Open] " .. state.hypotheses.H1_PreOpen_Open,
-			"[H2 InstantCut]   " .. state.hypotheses.H2_InstantCut_Commit,
-			"[H3 S2C Sync]     " .. state.hypotheses.H3_S2C_Order_Sync,
-			"[H4 PostReturn]   " .. state.hypotheses.H4_PostReturn_Clean,
-			"--- RECENT LOGS ---",
-		}
-		for i = math.max(1, #state.logs - 10), #state.logs do
-			hLines[#hLines + 1] = state.logs[i]
+		local view = {}
+		for i = math.max(1, #state.logs - 14), #state.logs do
+			view[#view + 1] = state.logs[i]
 		end
-		ui.logBox.Text = table.concat(hLines, "\n")
+		ui.logBox.Text = (#view > 0) and table.concat(view, "\n") or "Ready."
 	end)
 end
 
-local function executeCutByStrategy(reasonTag)
-	if state.cutTriggered then
+local function executeFixedInstantExit(reasonTag)
+	if state.cutFired then
 		return
 	end
-	state.cutTriggered = true
+	state.cutFired = true
 	state.pendingConfirm = true
 
-	if ui.targetBox then
-		state.targetTraitsRaw = tostring(ui.targetBox.Text or state.targetTraitsRaw)
+	if not state.armedSnap then
+		state.armedSnap = makeEntitySnapshot("AT_CONFIRM")
 	end
 
-	local sinceRoll = state.lastRollClock and (os.clock() - state.lastRollClock) or 0
-	state.lastCutLatencySec = sinceRoll
-	local _, infoQ = armAutoLoadQueue()
+	local _, infoQ = armAutoLoad()
 	addLog(
-		"CUT_EXEC",
+		"FIXED_EXIT",
 		string.format(
-			"%s | Mode=%s | SinceRoll=%.3fs | Rolls=%d | Armed=[%s | 1x:%s | 5x:%s] -> Now=[%s | 1x:%s | 5x:%s] | %s",
+			"%s | Mode=%s | Profile=%s | Rolls=%d | Armed=[%s | 1x:%s | 5x:%s] -> Now=[%s | 1x:%s | 5x:%s] | %s",
 			reasonTag,
-			state.cutMode,
-			sinceRoll,
-			state.rollCountSinceArm,
-			state.armedEntity and tostring(state.armedEntity.trait) or "N/A",
-			state.armedEntity and tostring(state.armedEntity.tok1x) or "N/A",
-			state.armedEntity and tostring(state.armedEntity.tok5x) or "N/A",
+			state.fixedExitMode,
+			state.preOpenProfile,
+			state.rollCount,
+			tostring(state.armedSnap.trait),
+			tostring(state.armedSnap.tok1x),
+			tostring(state.armedSnap.tok5x),
 			tostring(state.liveTrait),
 			tostring(state.tok1x),
 			tostring(state.tok5x),
 			infoQ
 		)
 	)
-	persistStateNow()
+	persistState()
 	refreshUI()
 
 	local lp = Players and Players.LocalPlayer
-	if state.cutMode == "AUTO_KICK" then
+	if state.fixedExitMode == "INSTANT_KICK" then
 		if lp then
 			pcall(function()
-				lp:Kick("LogicAuditor v1.0 AUTO_KICK")
+				lp:Kick("PreOpen Lab v3.0 Instant Exit")
 			end)
 		end
-	elseif state.cutMode == "AUTO_TP" then
-		if TeleportService and lp then
-			pcall(function()
-				TeleportService:Teleport(game.PlaceId, lp)
-			end)
-		end
-	elseif state.cutMode == "DOUBLE_TP_RACE" then
-		if TeleportService and lp then
-			pcall(function()
-				TeleportService:Teleport(game.PlaceId, lp)
-			end)
-			task.delay(0.05, function()
-				pcall(function()
-					TeleportService:Teleport(game.PlaceId, lp)
-				end)
-			end)
-		end
-	else
+	elseif state.fixedExitMode == "INSTANT_SHUTDOWN" then
+		pcall(function()
+			game:Shutdown()
+		end)
+	elseif state.fixedExitMode == "INSTANT_TP" then
 		if TeleportService and lp then
 			pcall(function()
 				TeleportService:Teleport(game.PlaceId, lp)
@@ -554,136 +441,73 @@ local function executeCutByStrategy(reasonTag)
 	end
 end
 
-local function toggleActivateRollback()
-	pcall(scanPathsAndEntity)
-	if ui.targetBox then
-		state.targetTraitsRaw = tostring(ui.targetBox.Text or state.targetTraitsRaw)
-	end
-	if not state.rollbackActive then
-		state.rollbackActive = true
-		state.cutTriggered = false
+local function toggleArmAndPreOpen()
+	pcall(resolvePathsAndEntities)
+	if not state.armed then
+		state.armed = true
+		state.cutFired = false
 		state.pendingConfirm = false
-		state.rollCountSinceArm = 0
-		state.lastRollClock = nil
-		state.lastCutLatencySec = nil
-		state.armedEntity = {
-			unitName = tostring(state.unitName),
-			trait = tostring(state.liveTrait),
-			tok1x = tostring(state.tok1x),
-			tok5x = tostring(state.tok5x),
-			openCycle = state.openCount,
-			armedAt = os.time(),
-		}
-		local okQ, infoQ = armAutoLoadQueue()
+		state.rollCount = 0
+		if not state.preOpenSnap then
+			state.preOpenSnap = makeEntitySnapshot("PRE_OPEN_INIT")
+		end
+		state.armedSnap = makeEntitySnapshot("ARMED")
+		local okQ, infoQ = armAutoLoad()
 		state.verdict = string.format(
-			"ACTIVE [%s] (%s): Armed=[%s | 1x:%s | 5x:%s].",
-			state.cutMode,
+			"ARMED [%s] (%s): [%s | 1x:%s | 5x:%s].",
+			state.preOpenProfile,
 			infoQ,
-			state.armedEntity.trait,
-			state.armedEntity.tok1x,
-			state.armedEntity.tok5x
+			state.armedSnap.trait,
+			state.armedSnap.tok1x,
+			state.armedSnap.tok5x
 		)
-		addLog("ACTIVATE", state.verdict .. " | queued=" .. tostring(okQ))
-		inspectEntityTransparency("ON_ACTIVATE")
-		persistStateNow()
+		addLog("ARM", state.verdict .. " | ok=" .. tostring(okQ))
+		persistState()
 	else
-		state.rollbackActive = false
-		state.cutTriggered = false
+		state.armed = false
+		state.cutFired = false
 		state.pendingConfirm = false
-		state.verdict = "Rollback deactivated."
-		addLog("DEACTIVATE", state.verdict)
-		persistStateNow()
+		state.verdict = "Disarmed."
+		addLog("DISARM", state.verdict)
+		persistState()
 	end
 	refreshUI()
 end
 
-local function confirmRollbackNow()
-	inspectEntityTransparency("PRE_CONFIRM")
-	if not state.armedEntity then
-		state.armedEntity = {
-			unitName = tostring(state.unitName),
-			trait = tostring(state.liveTrait),
-			tok1x = tostring(state.tok1x),
-			tok5x = tostring(state.tok5x),
-			openCycle = state.openCount,
-			armedAt = os.time(),
-		}
-	end
-	executeCutByStrategy("MANUAL_CONFIRM")
-end
-
-local function handlePostRollEvent(sourceTag)
-	pcall(scanPathsAndEntity)
-	evaluateH3Pair()
-	addLog(
-		"ROLL_DELTA",
-		string.format(
-			"[%s] #%d | Active=%s | Trait=%q | 1x=%s | 5x=%s",
-			sourceTag,
-			state.rollCountSinceArm,
-			tostring(state.rollbackActive),
-			state.liveTrait,
-			state.tok1x,
-			state.tok5x
-		)
-	)
-	refreshUI()
-
-	if not state.rollbackActive or state.cutMode == "MANUAL_CONFIRM" or state.cutTriggered then
+local function evaluateReturnState()
+	pcall(resolvePathsAndEntities)
+	local ref = state.armedSnap or state.preOpenSnap
+	if not ref then
 		return
 	end
 
-	if isDesiredTrait(state.liveTrait) then
-		state.rollbackActive = false
-		state.verdict = string.format("KEPT DESIRED TRAIT [%s].", tostring(state.liveTrait))
-		addLog("TARGET_KEPT", state.verdict)
-		persistStateNow()
-		refreshUI()
-		return
-	end
-
-	executeCutByStrategy("AUTO_ON_" .. sourceTag)
-end
-
-local function evaluateReturnVerdict()
-	pcall(scanPathsAndEntity)
-	if not state.armedEntity then
-		return
-	end
-	local preTrait = tostring(state.armedEntity.trait)
+	local refTrait = tostring(ref.trait)
 	local nowTrait = tostring(state.liveTrait)
-	local pre1x = tostring(state.armedEntity.tok1x)
+	local ref1x = tostring(ref.tok1x)
 	local now1x = tostring(state.tok1x)
-	local pre5x = tostring(state.armedEntity.tok5x)
+	local ref5x = tostring(ref.tok5x)
 	local now5x = tostring(state.tok5x)
 
-	local traitSame = (preTrait == nowTrait)
-	local t1Same = (pre1x == "Unknown") or (pre1x == now1x)
-	local t5Same = (pre5x == "Unknown") or (pre5x == now5x)
+	local sameTrait = (refTrait == nowTrait)
+	local same1x = (ref1x == "Unknown") or (ref1x == now1x)
+	local same5x = (ref5x == "Unknown") or (ref5x == now5x)
 
-	if traitSame and t1Same and t5Same then
-		state.verdict = string.format("RETURN VERDICT: RESTORED_ON_RETURN [%s | 1x:%s | 5x:%s]", preTrait, pre1x, pre5x)
-		state.hypotheses.H2_InstantCut_Commit = string.format("PASS_ROLLBACK (%s, lat=%.3fs)", state.cutMode, tonumber(state.lastCutLatencySec) or 0)
+	if sameTrait and same1x and same5x then
+		state.verdict = string.format("RETURN VERDICT: RESTORED_ON_RETURN [%s | 1x:%s | 5x:%s]", refTrait, ref1x, ref5x)
 	else
 		state.verdict = string.format(
-			"RETURN VERDICT: SERVER_COMMITTED_ON_RETURN [Now:%s | 1x:%s | 5x:%s] (Armed:%s | 1x:%s | 5x:%s)",
-			nowTrait, now1x, now5x, preTrait, pre1x, pre5x
+			"RETURN VERDICT: SERVER_COMMITTED_ON_RETURN [Now:%s | 1x:%s | 5x:%s] (Ref:%s | 1x:%s | 5x:%s)",
+			nowTrait, now1x, now5x, refTrait, ref1x, ref5x
 		)
-		state.hypotheses.H2_InstantCut_Commit = string.format("FAIL_ROLLBACK / HARD_COMMIT (%s, lat=%.3fs)", state.cutMode, tonumber(state.lastCutLatencySec) or 0)
 	end
 
 	state.pendingConfirm = false
-	state.rollbackActive = false
-	state.cutTriggered = false
-	state.rollCountSinceArm = 0
-	state.lastRollClock = nil
+	state.armed = false
+	state.cutFired = false
+	state.rollCount = 0
 
 	addLog("RETURN_VERDICT", state.verdict)
-	local cleanOk = inspectEntityTransparency("POST_RETURN")
-	state.hypotheses.H4_PostReturn_Clean = (cleanOk and state.alerts == 0)
-		and "PASS: Rolls reset to 0, Alerts=0 after return."
-		or string.format("CONDITIONAL: Alerts=%d after return.", state.alerts)
-	persistStateNow()
+	persistState()
 end
 
 local function bindWatchers()
@@ -691,33 +515,28 @@ local function bindWatchers()
 		local ep = ReplicatedStorage:FindFirstChild("endpoints")
 		local s2c = ep and ep:FindFirstChild("server_to_client")
 		if s2c then
-			local tokEv = s2c:FindFirstChild("token_trait_reroll_amount_changed")
-			if tokEv and tokEv:IsA("RemoteEvent") then
-				trackConn(tokEv.OnClientEvent:Connect(function(amount)
-					if destroyed then
-						return
-					end
-					state.lastTokenEventClock = os.clock()
-					evaluateH3Pair()
-					task.defer(function()
-						task.wait(0.02)
-						pcall(scanPathsAndEntity)
-						addLog("S2C_TOKEN", string.format("Ev=%s | 1x=%s | 5x=%s", tostring(amount), tostring(state.tok1x), tostring(state.tok5x)))
-						refreshUI()
-					end)
-				end))
-			end
-
 			local traitEv = s2c:FindFirstChild("unit_traits_changed")
 			if traitEv and traitEv:IsA("RemoteEvent") then
 				trackConn(traitEv.OnClientEvent:Connect(function()
 					if destroyed then
 						return
 					end
-					state.lastTraitEventClock = os.clock()
-					state.rollCountSinceArm += 1
-					state.lastRollClock = state.lastTraitEventClock
-					handlePostRollEvent("S2C_TRAIT")
+					state.rollCount += 1
+					pcall(resolvePathsAndEntities)
+					addLog("S2C_TRAIT", string.format("Roll#%d | Armed=%s | Trait=%q | 1x=%s | 5x=%s", state.rollCount, tostring(state.armed), state.liveTrait, state.tok1x, state.tok5x))
+					refreshUI()
+				end))
+			end
+
+			local tokEv = s2c:FindFirstChild("token_trait_reroll_amount_changed")
+			if tokEv and tokEv:IsA("RemoteEvent") then
+				trackConn(tokEv.OnClientEvent:Connect(function(amount)
+					if destroyed then
+						return
+					end
+					pcall(resolvePathsAndEntities)
+					addLog("S2C_TOKEN", string.format("Amt=%s | 1x=%s | 5x=%s", tostring(amount), state.tok1x, state.tok5x))
+					refreshUI()
 				end))
 			end
 		end
@@ -726,54 +545,23 @@ local function bindWatchers()
 	local lp = Players and Players.LocalPlayer
 	local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
 	local tr = pg and pg:FindFirstChild("TraitReroll")
-	if tr then
-		if tr:IsA("ScreenGui") then
-			trackConn(tr:GetPropertyChangedSignal("Enabled"):Connect(function()
-				if destroyed then
-					return
-				end
-				state.guiOpen = tr.Enabled
-				if not tr.Enabled then
-					pcall(scanPathsAndEntity)
-					state.preOpenSnapshot = {
-						unitName = state.unitName,
-						trait = state.liveTrait,
-						tok1x = state.tok1x,
-						tok5x = state.tok5x,
-						closedAt = os.clock(),
-					}
-					addLog("PRE_OPEN_SNAP", string.format("Closed | Unit=%s | Trait=%s | 1x=%s | 5x=%s", state.unitName, state.liveTrait, state.tok1x, state.tok5x))
-				else
-					state.openCount += 1
-					state.lastOpenAt = os.clock()
-					task.defer(function()
-						task.wait(0.1)
-						pcall(scanPathsAndEntity)
-						evaluateH1("ON_OPEN")
-						addLog("OPEN_ENTITY", string.format("Open#%d | Unit=%s | Trait=%s | 1x=%s | 5x=%s", state.openCount, state.unitName, state.liveTrait, state.tok1x, state.tok5x))
-						refreshUI()
-					end)
-				end
-				refreshUI()
-			end))
-		end
-
-		local function watchObj(obj)
-			if obj:IsA("TextLabel") and (obj.Name == "CurrentTraitText" or obj.Name == "name" or string.find(string.lower(obj.Name), "amount")) then
-				trackConn(obj:GetPropertyChangedSignal("Text"):Connect(function()
-					if destroyed then
-						return
-					end
-					pcall(scanPathsAndEntity)
-					refreshUI()
-				end))
+	if tr and tr:IsA("ScreenGui") then
+		trackConn(tr:GetPropertyChangedSignal("Enabled"):Connect(function()
+			if destroyed then
+				return
 			end
-		end
-		for _, d in ipairs(tr:GetDescendants()) do
-			watchObj(d)
-		end
-		trackConn(tr.DescendantAdded:Connect(function(d)
-			watchObj(d)
+			state.guiOpen = tr.Enabled
+			pcall(resolvePathsAndEntities)
+			if not tr.Enabled then
+				state.preOpenSnap = makeEntitySnapshot("PRE_OPEN_CLOSED")
+				addLog("PRE_OPEN", string.format("Closed | Profile=%s | Unit=%s | Trait=%s | 1x=%s | 5x=%s", state.preOpenProfile, state.unitName, state.liveTrait, state.tok1x, state.tok5x))
+				persistState()
+			else
+				state.openCount += 1
+				state.lastOpenAt = os.clock()
+				addLog("ON_OPEN", string.format("Open#%d | Profile=%s | Unit=%s | Trait=%s | 1x=%s | 5x=%s", state.openCount, state.preOpenProfile, state.unitName, state.liveTrait, state.tok1x, state.tok5x))
+			end
+			refreshUI()
 		end))
 	end
 end
@@ -817,8 +605,8 @@ local function buildUI()
 
 	ui.main = Instance.new("Frame")
 	ui.main.Name = "Main"
-	ui.main.Size = UDim2.new(0, 650, 0, 505)
-	ui.main.Position = UDim2.new(0.5, -325, 0.5, -252)
+	ui.main.Size = UDim2.new(0, 650, 0, 495)
+	ui.main.Position = UDim2.new(0.5, -325, 0.5, -247)
 	ui.main.BackgroundColor3 = C.bg
 	ui.main.BorderSizePixel = 0
 	ui.main.Parent = ui.screenGui
@@ -839,7 +627,7 @@ local function buildUI()
 	title.Font = Enum.Font.GothamBold
 	title.TextSize = 14
 	title.TextXAlignment = Enum.TextXAlignment.Left
-	title.Text = "LOGIC & LIFECYCLE AUDITOR v1.0 (CONDITIONAL MATRIX)"
+	title.Text = "PRE-OPEN & FIXED HARD-EXIT LAB v3.0"
 	title.Parent = ui.dragBar
 
 	ui.closeBtn = Instance.new("TextButton")
@@ -896,33 +684,18 @@ local function buildUI()
 		return b
 	end
 
-	ui.activateBtn = makeBtn("1. Activate Rollback", 12, 146, 158, C.accent)
-	ui.confirmBtn = makeBtn("2. Confirm Cut", 176, 146, 132, C.danger)
-	ui.modeBtn = makeBtn("Mode: AUTO_KICK", 314, 146, 168, C.btn)
-	ui.autoLoadBtn = makeBtn("Auto-Load: ON", 488, 146, 150, C.good)
+	ui.armBtn = makeBtn("1. Capture Pre/Arm", 12, 146, 152, C.accent)
+	ui.confirmBtn = makeBtn("2. Confirm Fixed Exit", 170, 146, 154, C.danger)
+	ui.profileBtn = makeBtn("PreOpen: BASELINE_SNAPSHOT", 330, 146, 196, C.btn)
+	ui.autoLoadBtn = makeBtn("Auto-Load: ON", 532, 146, 106, C.good)
 
-	ui.targetBox = Instance.new("TextBox")
-	ui.targetBox.Size = UDim2.new(0, 300, 0, 28)
-	ui.targetBox.Position = UDim2.new(0, 12, 0, 180)
-	ui.targetBox.BackgroundColor3 = C.panel
-	ui.targetBox.BorderSizePixel = 0
-	ui.targetBox.TextColor3 = C.text
-	ui.targetBox.Font = Enum.Font.Code
-	ui.targetBox.TextSize = 11
-	ui.targetBox.TextXAlignment = Enum.TextXAlignment.Left
-	ui.targetBox.ClearTextOnFocus = false
-	ui.targetBox.Text = state.targetTraitsRaw
-	ui.targetBox.Parent = ui.main
-	Instance.new("UICorner", ui.targetBox).CornerRadius = UDim.new(0, 5)
-	local pTarget = Instance.new("UIPadding", ui.targetBox)
-	pTarget.PaddingLeft = UDim.new(0, 6)
-
-	ui.delayBtn = makeBtn("LoadWait:3s", 318, 180, 108, C.btn)
-	ui.inspectBtn = makeBtn("Inspect", 432, 180, 84, C.btn)
-	ui.copyBtn = makeBtn("Copy Audit Report", 522, 180, 116, C.btn)
+	ui.snapPreBtn = makeBtn("Snap Pre-Open Now", 12, 180, 152, C.btn)
+	ui.delayBtn = makeBtn("LoadWait:3s", 170, 180, 114, C.btn)
+	ui.inspectBtn = makeBtn("Scan Entities", 290, 180, 118, C.btn)
+	ui.copyBtn = makeBtn("Copy v3.0 Report", 414, 180, 224, C.btn)
 
 	ui.logBox = Instance.new("TextBox")
-	ui.logBox.Size = UDim2.new(1, -24, 0, 278)
+	ui.logBox.Size = UDim2.new(1, -24, 0, 268)
 	ui.logBox.Position = UDim2.new(0, 12, 0, 215)
 	ui.logBox.BackgroundColor3 = C.panel
 	ui.logBox.BorderSizePixel = 0
@@ -943,39 +716,37 @@ end
 
 local function bindEvents()
 	bindSafeClick(ui.closeBtn, cleanupApp)
-	bindSafeClick(ui.activateBtn, toggleActivateRollback)
-	bindSafeClick(ui.confirmBtn, confirmRollbackNow)
-	bindSafeClick(ui.inspectBtn, function()
-		inspectEntityTransparency("MANUAL_INSPECT")
+	bindSafeClick(ui.armBtn, toggleArmAndPreOpen)
+	bindSafeClick(ui.confirmBtn, function()
+		executeFixedInstantExit("FIXED_CONFIRM")
+	end)
+
+	bindSafeClick(ui.snapPreBtn, function()
+		state.preOpenSnap = makeEntitySnapshot("MANUAL_PRE_OPEN")
+		addLog("PRE_OPEN", string.format("Snap [%s | 1x:%s | 5x:%s | Open:%s]", tostring(state.preOpenSnap.trait), tostring(state.preOpenSnap.tok1x), tostring(state.preOpenSnap.tok5x), tostring(state.preOpenSnap.open)))
+		persistState()
 		refreshUI()
 	end)
 
-	trackConn(ui.targetBox.FocusLost:Connect(function()
-		state.targetTraitsRaw = tostring(ui.targetBox.Text or "")
-		addLog("CONFIG", "Target traits -> " .. state.targetTraitsRaw)
-		persistStateNow()
-		refreshUI()
-	end))
-
-	bindSafeClick(ui.modeBtn, function()
+	bindSafeClick(ui.profileBtn, function()
 		local idx = 1
-		for i, m in ipairs(CUT_MODES) do
-			if m == state.cutMode then
-				idx = (i % #CUT_MODES) + 1
+		for i, p in ipairs(PRE_OPEN_PROFILES) do
+			if p == state.preOpenProfile then
+				idx = (i % #PRE_OPEN_PROFILES) + 1
 				break
 			end
 		end
-		state.cutMode = CUT_MODES[idx]
-		addLog("CONFIG", "Cut mode -> " .. state.cutMode)
-		persistStateNow()
+		state.preOpenProfile = PRE_OPEN_PROFILES[idx]
+		addLog("PROFILE", "PreOpen profile -> " .. state.preOpenProfile)
+		persistState()
 		refreshUI()
 	end)
 
 	bindSafeClick(ui.autoLoadBtn, function()
 		state.autoLoadOnTp = not state.autoLoadOnTp
-		local okQ, infoQ = armAutoLoadQueue()
-		addLog("AUTOLOAD", string.format("Auto-Load=%s (%s, ok=%s)", tostring(state.autoLoadOnTp), infoQ, tostring(okQ)))
-		persistStateNow()
+		local okQ, infoQ = armAutoLoad()
+		addLog("AUTOLOAD", string.format("AutoLoad=%s (%s, ok=%s)", tostring(state.autoLoadOnTp), infoQ, tostring(okQ)))
+		persistState()
 		refreshUI()
 	end)
 
@@ -989,28 +760,29 @@ local function bindEvents()
 			end
 		end
 		state.loadDelaySec = delays[idx]
-		local _, infoQ = armAutoLoadQueue()
-		addLog("CONFIG", string.format("Post-TP wait -> %ds (%s)", state.loadDelaySec, infoQ))
-		persistStateNow()
+		local _, infoQ = armAutoLoad()
+		addLog("CONFIG", string.format("LoadWait -> %ds (%s)", state.loadDelaySec, infoQ))
+		persistState()
+		refreshUI()
+	end)
+
+	bindSafeClick(ui.inspectBtn, function()
+		pcall(resolvePathsAndEntities)
+		addLog("SCAN", string.format("Unit=%s | Trait=%s | 1x=%s | 5x=%s | %s", tostring(state.unitName), tostring(state.liveTrait), tostring(state.tok1x), tostring(state.tok5x), state.pathMap))
 		refreshUI()
 	end)
 
 	bindSafeClick(ui.copyBtn, function()
-		pcall(scanPathsAndEntity)
+		pcall(resolvePathsAndEntities)
 		local diskLog = readTextSafe(LOG_FILE) or table.concat(state.logs, "\n")
 		local header = {
-			"=== LOGIC & LIFECYCLE AUDITOR v1.0 REPORT ===",
+			"=== PRE-OPEN & FIXED HARD-EXIT LAB v3.0 REPORT ===",
 			ui.statusLabel.Text,
 			ui.boardBox.Text,
-			"[H1 PreOpen/Open] " .. state.hypotheses.H1_PreOpen_Open,
-			"[H2 InstantCut]   " .. state.hypotheses.H2_InstantCut_Commit,
-			"[H3 S2C Sync]     " .. state.hypotheses.H3_S2C_Order_Sync,
-			"[H4 PostReturn]   " .. state.hypotheses.H4_PostReturn_Clean,
 			"--- LOGS ---",
 		}
-		local full = table.concat(header, "\n") .. "\n" .. diskLog
-		local ok = setClipboardSafe(full)
-		addLog("EXPORT", ok and "Copied audit report to clipboard." or "Clipboard unavailable.")
+		local ok = setClipboardSafe(table.concat(header, "\n") .. "\n" .. diskLog)
+		addLog("EXPORT", ok and "Copied v3.0 report." or "Clipboard unavailable.")
 		refreshUI()
 	end)
 
@@ -1049,7 +821,7 @@ pcall(function()
 end)
 
 task.defer(function()
-	local savedRunner = ensureRunnerFileSaved()
+	local savedRunner = ensureRunnerFile()
 
 	local parent = nil
 	if typeof(gethui) == "function" then
@@ -1069,7 +841,7 @@ task.defer(function()
 	bindEvents()
 	ui.screenGui.Parent = parent
 	bindWatchers()
-	pcall(scanPathsAndEntity)
+	pcall(resolvePathsAndEntities)
 	if state.guiOpen then
 		state.openCount = 1
 		state.lastOpenAt = os.clock()
@@ -1081,36 +853,23 @@ task.defer(function()
 		if tonumber(saved.loadDelaySec) then
 			state.loadDelaySec = tonumber(saved.loadDelaySec)
 		end
-		if type(saved.cutMode) == "string" then
-			state.cutMode = saved.cutMode
+		if type(saved.preOpenProfile) == "string" then
+			state.preOpenProfile = saved.preOpenProfile
 		end
-		if type(saved.targetTraitsRaw) == "string" then
-			state.targetTraitsRaw = saved.targetTraitsRaw
-			if ui.targetBox then
-				ui.targetBox.Text = state.targetTraitsRaw
-			end
+		if type(saved.fixedExitMode) == "string" then
+			state.fixedExitMode = saved.fixedExitMode
 		end
 		if tonumber(saved.alerts) then
 			state.alerts = tonumber(saved.alerts)
 		end
-		if tonumber(saved.rollCountSinceArm) then
-			state.rollCountSinceArm = tonumber(saved.rollCountSinceArm)
+		if tonumber(saved.rollCount) then
+			state.rollCount = tonumber(saved.rollCount)
 		end
-		if tonumber(saved.lastCutLatencySec) then
-			state.lastCutLatencySec = tonumber(saved.lastCutLatencySec)
+		if type(saved.preOpenSnap) == "table" then
+			state.preOpenSnap = saved.preOpenSnap
 		end
-		if type(saved.preOpenSnapshot) == "table" then
-			state.preOpenSnapshot = saved.preOpenSnapshot
-		end
-		if type(saved.armedEntity) == "table" then
-			state.armedEntity = saved.armedEntity
-		end
-		if type(saved.hypotheses) == "table" then
-			for k, v in pairs(saved.hypotheses) do
-				if type(v) == "string" then
-					state.hypotheses[k] = v
-				end
-			end
+		if type(saved.armedSnap) == "table" then
+			state.armedSnap = saved.armedSnap
 		end
 	end
 
@@ -1124,14 +883,14 @@ task.defer(function()
 		end
 	end
 
-	local okQ, infoQ = armAutoLoadQueue()
-	addLog("BOOT", string.format("Auditor v1.0 started | runner=%s | %s (ok=%s)", tostring(savedRunner), infoQ, tostring(okQ)))
+	local okQ, infoQ = armAutoLoad()
+	addLog("BOOT", string.format("v3.0 started | runner=%s | %s (ok=%s)", tostring(savedRunner), infoQ, tostring(okQ)))
 
 	if type(saved) == "table" and saved.pendingConfirm then
-		evaluateReturnVerdict()
+		evaluateReturnState()
 	else
-		inspectEntityTransparency("ON_BOOT")
-		persistStateNow()
+		state.preOpenSnap = makeEntitySnapshot("BOOT_PRE_OPEN")
+		persistState()
 	end
 
 	refreshUI()
