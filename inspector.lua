@@ -12,11 +12,11 @@ local CoreGui = getServiceSafe("CoreGui")
 local UserInputService = getServiceSafe("UserInputService")
 local HttpService = getServiceSafe("HttpService")
 
-local APP_TAG = "RollbackLab_v4_3_DiagLog"
-local GUARD_KEY = "__LiveTrialGuard_" .. APP_TAG
-local STATE_FILE = "RollbackLab_v4_3_State.json"
-local LOG_FILE = "RollbackLab_v4_3_Logs.txt"
-local RUNNER_FILE = "RollbackLab_v4_1_Runner.lua"
+local APP_TAG = "RollInspector_RollbackLab_v1_0"
+local GUARD_KEY = "__StandaloneGuard_" .. APP_TAG
+local STATE_FILE = "RollInspector_v1_0_State.json"
+local LOG_FILE = "RollInspector_v1_0_Logs.txt"
+local RUNNER_FILE = "RollInspector_v1_0_Runner.lua"
 
 local connections = {}
 local destroyed = false
@@ -39,16 +39,23 @@ local state = {
 	rollbackActive = false,
 	autoLoadOnTp = true,
 	loadDelaySec = 3,
-	exitMethod = "TELEPORT",
+	exitMethod = "TELEPORT", -- TELEPORT | KICK_TP | SHUTDOWN
 	unitGuid = "Unknown",
 	unitName = "Unknown",
 	liveTrait = "N/A",
 	tok1x = "Unknown",
 	tok5x = "Unknown",
-	armedBase = nil,
+	guiOpen = false,
+	openCount = 0,
+	lastOpenAt = 0,
+	armedEntity = nil,
+	rollCountSinceArm = 0,
+	lastRollClock = nil,
+	confirmClock = nil,
 	pendingConfirm = false,
-	conflictCount = 0,
-	verdict = "v4.3 Ready: Persistent disk logging + Rollback Active health checks.",
+	alerts = 0,
+	pathStatus = "Checking...",
+	verdict = "v1.0 Ready: Stabilize TraitReroll window, Inspect Entity, then Activate before rolling.",
 	logs = {},
 }
 
@@ -176,9 +183,11 @@ local function persistStateNow()
 		exitMethod = state.exitMethod,
 		unitGuid = state.unitGuid,
 		unitName = state.unitName,
-		armedBase = state.armedBase,
+		openCount = state.openCount,
+		armedEntity = state.armedEntity,
+		rollCountSinceArm = state.rollCountSinceArm,
 		pendingConfirm = state.pendingConfirm,
-		conflictCount = state.conflictCount,
+		alerts = state.alerts,
 		verdict = state.verdict,
 	})
 end
@@ -188,15 +197,14 @@ local function ensureRunnerFileSaved()
 	if existing and #existing > 200 then
 		return true
 	end
-	local src = nil
 	if type(debug) == "table" and type(debug.info) == "function" then
 		local okInfo, infoSrc = pcall(debug.info, 1, "s")
 		if okInfo and type(infoSrc) == "string" and string.sub(infoSrc, 1, 1) == "@" then
-			src = readTextSafe(string.sub(infoSrc, 2))
+			local src = readTextSafe(string.sub(infoSrc, 2))
+			if src and #src > 200 then
+				return writeTextSafe(RUNNER_FILE, src)
+			end
 		end
-	end
-	if src and #src > 200 then
-		return writeTextSafe(RUNNER_FILE, src)
 	end
 	return false
 end
@@ -240,85 +248,117 @@ end
 	return false, tostring(errQ)
 end
 
-local function scanGuiState()
+local function scanPathsAndEntity()
 	local lp = Players and Players.LocalPlayer
 	local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
-	if not pg then
+	local tr = pg and pg:FindFirstChild("TraitReroll")
+
+	local hasTraitEv = false
+	local hasTokEv = false
+	if ReplicatedStorage then
+		local ep = ReplicatedStorage:FindFirstChild("endpoints")
+		local s2c = ep and ep:FindFirstChild("server_to_client")
+		if s2c then
+			hasTraitEv = (s2c:FindFirstChild("unit_traits_changed") ~= nil)
+			hasTokEv = (s2c:FindFirstChild("token_trait_reroll_amount_changed") ~= nil)
+		end
+	end
+
+	state.pathStatus = string.format(
+		"UI.TraitReroll:%s | S2C.Trait:%s | S2C.Tok:%s",
+		tr and "OK" or "MISSING",
+		hasTraitEv and "OK" or "MISSING",
+		hasTokEv and "OK" or "MISSING"
+	)
+
+	if not tr then
+		state.guiOpen = false
 		return
 	end
 
-	local tr = pg:FindFirstChild("TraitReroll")
-	if tr then
-		local cur = tr:FindFirstChild("CurrentTraitText", true)
-		if cur and cur:IsA("TextLabel") and cur.Text ~= "" then
-			state.liveTrait = cur.Text
-		end
+	state.guiOpen = (tr:IsA("ScreenGui") and tr.Enabled) or false
 
-		local recv = tr:FindFirstChild("ReceiveUnit", true)
-		if recv then
-			local nameLbl = recv:FindFirstChild("name", true)
-			if nameLbl and nameLbl:IsA("TextLabel") and nameLbl.Text ~= "" and nameLbl.Text ~= "???" then
-				state.unitName = nameLbl.Text
-			end
-			for _, attrKey in ipairs({ "GUID", "guid", "UnitGUID", "UniqueId", "id" }) do
-				local v = recv:GetAttribute(attrKey)
-				if type(v) == "string" and #v > 10 then
-					state.unitGuid = v
-					break
-				end
-			end
-		end
+	local cur = tr:FindFirstChild("CurrentTraitText", true)
+	if cur and cur:IsA("TextLabel") and cur.Text ~= "" then
+		state.liveTrait = cur.Text
+	end
 
-		local utf = tr:FindFirstChild("UseTokenFrame", true)
-		if utf then
-			local foundPairs = {}
-			for _, d in ipairs(utf:GetDescendants()) do
-				if d:IsA("TextLabel") and string.find(d.Text, "^%d+%s*/%s*%d+$") then
-					local clean = string.gsub(d.Text, "%s+", "")
-					foundPairs[#foundPairs + 1] = { text = clean, x = d.AbsolutePosition.X }
-				end
-			end
-			table.sort(foundPairs, function(a, b)
-				return a.x < b.x
-			end)
-			if foundPairs[1] then
-				state.tok1x = foundPairs[1].text
-			end
-			if foundPairs[2] then
-				state.tok5x = foundPairs[2].text
+	local recv = tr:FindFirstChild("ReceiveUnit", true)
+	if recv then
+		local nameLbl = recv:FindFirstChild("name", true)
+		if nameLbl and nameLbl:IsA("TextLabel") and nameLbl.Text ~= "" and nameLbl.Text ~= "???" then
+			state.unitName = nameLbl.Text
+		end
+		for _, attrKey in ipairs({ "GUID", "guid", "UnitGUID", "UniqueId", "id" }) do
+			local v = recv:GetAttribute(attrKey)
+			if type(v) == "string" and #v > 10 then
+				state.unitGuid = v
+				break
 			end
 		end
+	end
+
+	local foundPairs = {}
+	local scope = tr:FindFirstChild("UseTokenFrame", true) or tr
+	for _, d in ipairs(scope:GetDescendants()) do
+		if d:IsA("TextLabel") and d.Visible and string.find(d.Text, "^%s*%d+%s*/%s*%d+%s*$") then
+			local clean = string.gsub(d.Text, "%s+", "")
+			foundPairs[#foundPairs + 1] = { text = clean, x = d.AbsolutePosition.X }
+		end
+	end
+	table.sort(foundPairs, function(a, b)
+		return a.x < b.x
+	end)
+	if foundPairs[1] then
+		state.tok1x = foundPairs[1].text
+	end
+	if foundPairs[2] then
+		state.tok5x = foundPairs[2].text
 	end
 end
 
-local function checkRollbackHealth(phaseTag)
-	pcall(scanGuiState)
-	local issues = {}
+local function inspectEntityTransparency(stageTag)
+	pcall(scanPathsAndEntity)
+	local warnings = {}
 
-	if state.rollbackActive and not state.armedBase then
-		issues[#issues + 1] = "Active without baseline"
+	if not state.guiOpen then
+		warnings[#warnings + 1] = "TraitReroll closed/hidden"
 	end
-	if state.armedBase then
-		if state.armedBase.unitGuid ~= "Unknown" and state.unitGuid ~= "Unknown" and state.armedBase.unitGuid ~= state.unitGuid then
-			issues[#issues + 1] = "Unit GUID mismatch"
-		end
-		if state.armedBase.trait == "N/A" then
-			issues[#issues + 1] = "Baseline trait was N/A"
-		end
+	if state.openCount > 1 and (os.clock() - state.lastOpenAt) < 1.5 then
+		warnings[#warnings + 1] = "Rapid re-open (<1.5s) - entity state may still be settling"
 	end
-	if state.liveTrait == "N/A" and state.tok1x == "Unknown" and state.tok5x == "Unknown" then
-		issues[#issues + 1] = "TraitReroll state not readable"
+	if state.unitName == "Unknown" or state.liveTrait == "N/A" then
+		warnings[#warnings + 1] = "Unit name or CurrentTraitText not settled"
+	end
+	if state.armedEntity and state.armedEntity.unitGuid ~= "Unknown" and state.unitGuid ~= "Unknown" and state.armedEntity.unitGuid ~= state.unitGuid then
+		warnings[#warnings + 1] = "Unit GUID changed after arming"
+	end
+	if state.tok5x == "Unknown" then
+		warnings[#warnings + 1] = "5x counter not visible/found in current view"
+	end
+	if not state.rollbackActive and state.rollCountSinceArm > 0 then
+		warnings[#warnings + 1] = "Rolls detected while Rollback is NOT active"
 	end
 
-	if #issues > 0 then
-		state.conflictCount += #issues
-		addLog("DIAG_ISSUE", string.format("[%s] %s", phaseTag, table.concat(issues, "; ")))
+	if #warnings > 0 then
+		state.alerts += #warnings
+		addLog("INSPECT_WARN", string.format("[%s] %s", stageTag, table.concat(warnings, " | ")))
 		return false
 	end
 
 	addLog(
-		"DIAG_OK",
-		string.format("[%s] Active=%s | Trait=%s | 1x=%s | 5x=%s", phaseTag, tostring(state.rollbackActive), tostring(state.liveTrait), tostring(state.tok1x), tostring(state.tok5x))
+		"INSPECT_OK",
+		string.format(
+			"[%s] Open=%s (#%d) | Unit=%s | Trait=%s | 1x=%s | 5x=%s | Rolls=%d",
+			stageTag,
+			tostring(state.guiOpen),
+			state.openCount,
+			tostring(state.unitName),
+			tostring(state.liveTrait),
+			tostring(state.tok1x),
+			tostring(state.tok5x),
+			state.rollCountSinceArm
+		)
 	)
 	return true
 end
@@ -327,31 +367,34 @@ local function refreshUI()
 	if destroyed or not ui.main then
 		return
 	end
-	pcall(scanGuiState)
+	pcall(scanPathsAndEntity)
 	pcall(function()
 		ui.statusLabel.Text = string.format(
-			"v4.3 DiagLog | Active:%s | AutoLoad:%s (%ds) | Cut:%s | Issues:%d",
+			"v1.0 Lab | Active:%s | Open:%s (#%d) | Rolls:%d | AutoLoad:%s (%ds) | Alerts:%d",
 			state.rollbackActive and "ON" or "OFF",
+			tostring(state.guiOpen),
+			state.openCount,
+			state.rollCountSinceArm,
 			state.autoLoadOnTp and "ON" or "OFF",
 			state.loadDelaySec,
-			state.exitMethod,
-			state.conflictCount
+			state.alerts
 		)
 
 		local baseStr = "None"
-		if state.armedBase then
+		if state.armedEntity then
 			baseStr = string.format(
-				"%s | 1x:%s | 5x:%s",
-				tostring(state.armedBase.trait),
-				tostring(state.armedBase.tok1x),
-				tostring(state.armedBase.tok5x)
+				"%s | 1x:%s | 5x:%s | Open#%d",
+				tostring(state.armedEntity.trait),
+				tostring(state.armedEntity.tok1x),
+				tostring(state.armedEntity.tok5x),
+				tonumber(state.armedEntity.openCycle) or 0
 			)
 		end
 
 		ui.boardBox.Text = table.concat({
 			string.format("Unit: %s | GUID: %s", tostring(state.unitName), tostring(state.unitGuid)),
-			string.format("Now: [%s | 1x:%s | 5x:%s]  ||  Base: [%s]", tostring(state.liveTrait), tostring(state.tok1x), tostring(state.tok5x), baseStr),
-			state.verdict,
+			string.format("Now: [%s | 1x:%s | 5x:%s]  ||  Armed: [%s]", tostring(state.liveTrait), tostring(state.tok1x), tostring(state.tok5x), baseStr),
+			string.format("%s | %s", state.pathStatus, state.verdict),
 		}, "\n")
 
 		ui.activateBtn.Text = state.rollbackActive and "1. Rollback: ACTIVE" or "1. Activate Rollback"
@@ -371,35 +414,38 @@ local function refreshUI()
 end
 
 local function toggleActivateRollback()
-	pcall(scanGuiState)
+	pcall(scanPathsAndEntity)
 	if not state.rollbackActive then
 		state.rollbackActive = true
 		state.pendingConfirm = false
-		state.armedBase = {
+		state.rollCountSinceArm = 0
+		state.lastRollClock = nil
+		state.armedEntity = {
 			unitGuid = tostring(state.unitGuid),
 			unitName = tostring(state.unitName),
 			trait = tostring(state.liveTrait),
 			tok1x = tostring(state.tok1x),
 			tok5x = tostring(state.tok5x),
+			openCycle = state.openCount,
 			armedAt = os.time(),
 		}
 		local okQ, infoQ = armAutoLoadQueue()
 		state.verdict = string.format(
-			"ACTIVE (%s): Base=[%s | 1x:%s | 5x:%s]. Roll manually, then Confirm.",
+			"ACTIVE (%s): Armed=[%s | 1x:%s | 5x:%s | Open#%d]. Roll manually, then Confirm.",
 			infoQ,
-			state.armedBase.trait,
-			state.armedBase.tok1x,
-			state.armedBase.tok5x
+			state.armedEntity.trait,
+			state.armedEntity.tok1x,
+			state.armedEntity.tok5x,
+			state.openCount
 		)
 		addLog("ACTIVATE", state.verdict .. " | queued=" .. tostring(okQ))
-		checkRollbackHealth("AFTER_ACTIVATE")
+		inspectEntityTransparency("ON_ACTIVATE")
 		persistStateNow()
 	else
 		state.rollbackActive = false
 		state.pendingConfirm = false
 		state.verdict = "Rollback deactivated."
 		addLog("DEACTIVATE", state.verdict)
-		checkRollbackHealth("AFTER_DEACTIVATE")
 		persistStateNow()
 	end
 	refreshUI()
@@ -422,7 +468,7 @@ local function executeSessionCut()
 			end)
 			task.wait(0.02)
 			pcall(function()
-				lp:Kick("RollbackLab v4.3 Confirm Rollback")
+				lp:Kick("RollInspector v1.0 Confirm Rollback")
 			end)
 		end
 	elseif state.exitMethod == "SHUTDOWN" then
@@ -433,26 +479,31 @@ local function executeSessionCut()
 end
 
 local function confirmRollbackNow()
-	checkRollbackHealth("PRE_CONFIRM")
-	if not state.armedBase then
-		state.armedBase = {
+	inspectEntityTransparency("PRE_CONFIRM")
+	if not state.armedEntity then
+		state.armedEntity = {
 			unitGuid = tostring(state.unitGuid),
 			unitName = tostring(state.unitName),
 			trait = tostring(state.liveTrait),
 			tok1x = tostring(state.tok1x),
 			tok5x = tostring(state.tok5x),
+			openCycle = state.openCount,
 			armedAt = os.time(),
 		}
 	end
 	state.pendingConfirm = true
+	state.confirmClock = os.clock()
+	local sinceRoll = state.lastRollClock and string.format("%.2fs", os.clock() - state.lastRollClock) or "N/A"
 	local okQ, infoQ = armAutoLoadQueue()
 	addLog(
 		"CONFIRM",
 		string.format(
-			"Confirm pressed | Base=[%s | 1x:%s | 5x:%s] -> Now=[%s | 1x:%s | 5x:%s] | %s | Cut=%s",
-			tostring(state.armedBase.trait),
-			tostring(state.armedBase.tok1x),
-			tostring(state.armedBase.tok5x),
+			"Confirm pressed | SinceLastRoll=%s | Rolls=%d | Armed=[%s | 1x:%s | 5x:%s] -> Now=[%s | 1x:%s | 5x:%s] | %s | Cut=%s",
+			sinceRoll,
+			state.rollCountSinceArm,
+			tostring(state.armedEntity.trait),
+			tostring(state.armedEntity.tok1x),
+			tostring(state.armedEntity.tok5x),
 			tostring(state.liveTrait),
 			tostring(state.tok1x),
 			tostring(state.tok5x),
@@ -465,16 +516,16 @@ local function confirmRollbackNow()
 	executeSessionCut()
 end
 
-local function evaluatePostSession()
-	pcall(scanGuiState)
-	if not state.armedBase then
+local function evaluateReturnVerdict()
+	pcall(scanPathsAndEntity)
+	if not state.armedEntity then
 		return
 	end
-	local preTrait = tostring(state.armedBase.trait)
+	local preTrait = tostring(state.armedEntity.trait)
 	local nowTrait = tostring(state.liveTrait)
-	local pre1x = tostring(state.armedBase.tok1x)
+	local pre1x = tostring(state.armedEntity.tok1x)
 	local now1x = tostring(state.tok1x)
-	local pre5x = tostring(state.armedBase.tok5x)
+	local pre5x = tostring(state.armedEntity.tok5x)
 	local now5x = tostring(state.tok5x)
 
 	local traitSame = (preTrait == nowTrait)
@@ -482,21 +533,21 @@ local function evaluatePostSession()
 	local t5Same = (pre5x == "Unknown") or (pre5x == now5x)
 
 	if traitSame and t1Same and t5Same then
-		state.verdict = string.format("POST-RESULT: MATCHED BASE [%s | 1x:%s | 5x:%s]", preTrait, pre1x, pre5x)
+		state.verdict = string.format("RETURN VERDICT: RESTORED_ON_RETURN [%s | 1x:%s | 5x:%s]", preTrait, pre1x, pre5x)
 	else
 		state.verdict = string.format(
-			"POST-RESULT: CHANGED TO [%s | 1x:%s | 5x:%s] (Base: [%s | 1x:%s | 5x:%s])",
+			"RETURN VERDICT: SERVER_COMMITTED_ON_RETURN [%s | 1x:%s | 5x:%s] (Armed: [%s | 1x:%s | 5x:%s])",
 			nowTrait, now1x, now5x, preTrait, pre1x, pre5x
 		)
 	end
 	state.pendingConfirm = false
 	state.rollbackActive = false
-	addLog("POST_RESULT", state.verdict)
-	checkRollbackHealth("POST_RETURN")
+	addLog("RETURN_VERDICT", state.verdict)
+	inspectEntityTransparency("POST_RETURN")
 	persistStateNow()
 end
 
-local function bindPassiveWatchers()
+local function bindWatchers()
 	if ReplicatedStorage then
 		local ep = ReplicatedStorage:FindFirstChild("endpoints")
 		local s2c = ep and ep:FindFirstChild("server_to_client")
@@ -509,7 +560,7 @@ local function bindPassiveWatchers()
 					end
 					task.defer(function()
 						task.wait(0.03)
-						pcall(scanGuiState)
+						pcall(scanPathsAndEntity)
 						addLog("S2C_TOKEN", string.format("Ev=%s | 1x=%s | 5x=%s", tostring(amount), tostring(state.tok1x), tostring(state.tok5x)))
 						refreshUI()
 					end)
@@ -525,10 +576,15 @@ local function bindPassiveWatchers()
 					if unitId ~= nil then
 						state.unitGuid = tostring(unitId)
 					end
+					state.rollCountSinceArm += 1
+					state.lastRollClock = os.clock()
 					task.defer(function()
 						task.wait(0.05)
-						pcall(scanGuiState)
-						addLog("ROLL_EVENT", string.format("Trait=%q | 1x=%s | 5x=%s", state.liveTrait, state.tok1x, state.tok5x))
+						pcall(scanPathsAndEntity)
+						addLog(
+							"ROLL_DELTA",
+							string.format("#%d | Active=%s | Trait=%q | 1x=%s | 5x=%s", state.rollCountSinceArm, tostring(state.rollbackActive), state.liveTrait, state.tok1x, state.tok5x)
+						)
 						refreshUI()
 					end)
 				end))
@@ -540,6 +596,26 @@ local function bindPassiveWatchers()
 	local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
 	local tr = pg and pg:FindFirstChild("TraitReroll")
 	if tr then
+		if tr:IsA("ScreenGui") then
+			trackConn(tr:GetPropertyChangedSignal("Enabled"):Connect(function()
+				if destroyed then
+					return
+				end
+				state.guiOpen = tr.Enabled
+				if tr.Enabled then
+					state.openCount += 1
+					state.lastOpenAt = os.clock()
+					task.defer(function()
+						task.wait(0.1)
+						pcall(scanPathsAndEntity)
+						addLog("OPEN_ENTITY", string.format("Open#%d | Unit=%s | Trait=%s | 1x=%s | 5x=%s", state.openCount, state.unitName, state.liveTrait, state.tok1x, state.tok5x))
+						refreshUI()
+					end)
+				end
+				refreshUI()
+			end))
+		end
+
 		local function watchText(obj)
 			if obj:IsA("TextLabel") and obj.Name == "CurrentTraitText" then
 				trackConn(obj:GetPropertyChangedSignal("Text"):Connect(function()
@@ -587,8 +663,8 @@ local function bindSafeClick(btn, fn)
 	trackConn(btn.MouseButton1Click:Connect(function()
 		local ok, err = pcall(fn)
 		if not ok then
-			state.conflictCount += 1
-			addLog("BTN_ERR", tostring(err))
+			state.alerts += 1
+			addLog("ERR", tostring(err))
 			refreshUI()
 		end
 	end))
@@ -599,12 +675,12 @@ local function buildUI()
 	ui.screenGui.Name = APP_TAG
 	ui.screenGui.ResetOnSpawn = false
 	ui.screenGui.IgnoreGuiInset = true
-	ui.screenGui.DisplayOrder = 230
+	ui.screenGui.DisplayOrder = 250
 
 	ui.main = Instance.new("Frame")
 	ui.main.Name = "Main"
-	ui.main.Size = UDim2.new(0, 595, 0, 455)
-	ui.main.Position = UDim2.new(0.5, -297, 0.5, -227)
+	ui.main.Size = UDim2.new(0, 610, 0, 460)
+	ui.main.Position = UDim2.new(0.5, -305, 0.5, -230)
 	ui.main.BackgroundColor3 = C.bg
 	ui.main.BorderSizePixel = 0
 	ui.main.Parent = ui.screenGui
@@ -625,7 +701,7 @@ local function buildUI()
 	title.Font = Enum.Font.GothamBold
 	title.TextSize = 14
 	title.TextXAlignment = Enum.TextXAlignment.Left
-	title.Text = "ROLLBACK LAB v4.3 — PERSISTENT LOG & DIAGNOSTICS"
+	title.Text = "ROLL INSPECTOR & ROLLBACK LAB v1.0"
 	title.Parent = ui.dragBar
 
 	ui.closeBtn = Instance.new("TextButton")
@@ -651,7 +727,7 @@ local function buildUI()
 	ui.statusLabel.Parent = ui.main
 
 	ui.boardBox = Instance.new("TextLabel")
-	ui.boardBox.Size = UDim2.new(1, -24, 0, 74)
+	ui.boardBox.Size = UDim2.new(1, -24, 0, 78)
 	ui.boardBox.Position = UDim2.new(0, 12, 0, 62)
 	ui.boardBox.BackgroundColor3 = C.card
 	ui.boardBox.BorderSizePixel = 0
@@ -682,17 +758,18 @@ local function buildUI()
 		return b
 	end
 
-	ui.activateBtn = makeBtn("1. Activate Rollback", 12, 144, 152, C.accent)
-	ui.confirmBtn = makeBtn("2. Confirm Rollback", 170, 144, 152, C.danger)
-	ui.autoLoadBtn = makeBtn("Auto-Load: ON", 328, 144, 114, C.good)
-	ui.delayBtn = makeBtn("LoadWait:3s", 448, 144, 135, C.btn)
+	ui.activateBtn = makeBtn("1. Activate Rollback", 12, 148, 158, C.accent)
+	ui.confirmBtn = makeBtn("2. Confirm Rollback", 176, 148, 158, C.danger)
+	ui.inspectBtn = makeBtn("Inspect Entity", 340, 148, 122, C.btn)
+	ui.autoLoadBtn = makeBtn("Auto-Load: ON", 468, 148, 130, C.good)
 
-	ui.modeBtn = makeBtn("Cut: TELEPORT", 12, 180, 145, C.btn)
-	ui.copyBtn = makeBtn("Copy v4.3 Log & Report", 163, 180, 420, C.btn)
+	ui.delayBtn = makeBtn("LoadWait:3s", 12, 184, 122, C.btn)
+	ui.modeBtn = makeBtn("Cut: TELEPORT", 140, 184, 140, C.btn)
+	ui.copyBtn = makeBtn("Copy v1.0 Inspector Report", 286, 184, 312, C.btn)
 
 	ui.logBox = Instance.new("TextBox")
 	ui.logBox.Size = UDim2.new(1, -24, 0, 224)
-	ui.logBox.Position = UDim2.new(0, 12, 0, 216)
+	ui.logBox.Position = UDim2.new(0, 12, 0, 220)
 	ui.logBox.BackgroundColor3 = C.panel
 	ui.logBox.BorderSizePixel = 0
 	ui.logBox.TextColor3 = C.text
@@ -714,6 +791,10 @@ local function bindEvents()
 	bindSafeClick(ui.closeBtn, cleanupApp)
 	bindSafeClick(ui.activateBtn, toggleActivateRollback)
 	bindSafeClick(ui.confirmBtn, confirmRollbackNow)
+	bindSafeClick(ui.inspectBtn, function()
+		inspectEntityTransparency("MANUAL_INSPECT")
+		refreshUI()
+	end)
 
 	bindSafeClick(ui.autoLoadBtn, function()
 		state.autoLoadOnTp = not state.autoLoadOnTp
@@ -755,17 +836,17 @@ local function bindEvents()
 	end)
 
 	bindSafeClick(ui.copyBtn, function()
-		pcall(scanGuiState)
+		pcall(scanPathsAndEntity)
 		local diskLog = readTextSafe(LOG_FILE) or table.concat(state.logs, "\n")
 		local header = {
-			"=== ROLLBACK LAB v4.3 — DIAGNOSTIC LOG REPORT ===",
+			"=== ROLL INSPECTOR & ROLLBACK LAB v1.0 REPORT ===",
 			ui.statusLabel.Text,
 			ui.boardBox.Text,
-			"--- PERSISTENT LOGS ---",
+			"--- LOGS ---",
 		}
 		local full = table.concat(header, "\n") .. "\n" .. diskLog
 		local ok = setClipboardSafe(full)
-		addLog("EXPORT", ok and "Copied v4.3 log report to clipboard." or "Clipboard unavailable.")
+		addLog("EXPORT", ok and "Copied v1.0 report to clipboard." or "Clipboard unavailable.")
 		refreshUI()
 	end)
 
@@ -823,8 +904,12 @@ task.defer(function()
 	buildUI()
 	bindEvents()
 	ui.screenGui.Parent = parent
-	bindPassiveWatchers()
-	pcall(scanGuiState)
+	bindWatchers()
+	pcall(scanPathsAndEntity)
+	if state.guiOpen then
+		state.openCount = 1
+		state.lastOpenAt = os.clock()
+	end
 
 	local saved = readJsonSafe(STATE_FILE)
 	if type(saved) == "table" then
@@ -835,13 +920,16 @@ task.defer(function()
 		if type(saved.exitMethod) == "string" then
 			state.exitMethod = saved.exitMethod
 		end
-		if tonumber(saved.conflictCount) then
-			state.conflictCount = tonumber(saved.conflictCount)
+		if tonumber(saved.alerts) then
+			state.alerts = tonumber(saved.alerts)
 		end
-		if type(saved.armedBase) == "table" then
-			state.armedBase = saved.armedBase
-			if saved.armedBase.unitGuid and saved.armedBase.unitGuid ~= "Unknown" then
-				state.unitGuid = saved.armedBase.unitGuid
+		if tonumber(saved.rollCountSinceArm) then
+			state.rollCountSinceArm = tonumber(saved.rollCountSinceArm)
+		end
+		if type(saved.armedEntity) == "table" then
+			state.armedEntity = saved.armedEntity
+			if saved.armedEntity.unitGuid and saved.armedEntity.unitGuid ~= "Unknown" then
+				state.unitGuid = saved.armedEntity.unitGuid
 			end
 		end
 	end
@@ -857,11 +945,11 @@ task.defer(function()
 	end
 
 	local okQ, infoQ = armAutoLoadQueue()
-	addLog("BOOT", string.format("v4.3 booted | runnerSaved=%s | %s (ok=%s)", tostring(savedRunner), infoQ, tostring(okQ)))
-	checkRollbackHealth("ON_BOOT")
+	addLog("BOOT", string.format("v1.0 started | runner=%s | %s (ok=%s)", tostring(savedRunner), infoQ, tostring(okQ)))
+	inspectEntityTransparency("ON_BOOT")
 
 	if type(saved) == "table" and saved.pendingConfirm then
-		evaluatePostSession()
+		evaluateReturnVerdict()
 	else
 		persistStateNow()
 	end
