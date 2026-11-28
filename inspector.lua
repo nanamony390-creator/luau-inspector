@@ -12,11 +12,11 @@ local CoreGui = getServiceSafe("CoreGui")
 local UserInputService = getServiceSafe("UserInputService")
 local HttpService = getServiceSafe("HttpService")
 
-local APP_TAG = "RollInspector_RollbackLab_v1_1"
+local APP_TAG = "RollInspector_RollbackLab_v2_0"
 local GUARD_KEY = "__StandaloneGuard_" .. APP_TAG
-local STATE_FILE = "RollInspector_v1_1_State.json"
-local LOG_FILE = "RollInspector_v1_1_Logs.txt"
-local RUNNER_FILE = "RollInspector_v1_1_Runner.lua"
+local STATE_FILE = "RollInspector_v2_0_State.json"
+local LOG_FILE = "RollInspector_v2_0_Logs.txt"
+local RUNNER_FILE = "RollInspector_v2_0_Runner.lua"
 
 local connections = {}
 local destroyed = false
@@ -35,11 +35,15 @@ local C = {
 	btn = Color3.fromRGB(42, 48, 62),
 }
 
+local CUT_MODES = { "AUTO_KICK", "AUTO_TP", "DOUBLE_TP_RACE", "MANUAL_CONFIRM" }
+
 local state = {
 	rollbackActive = false,
 	autoLoadOnTp = true,
 	loadDelaySec = 3,
-	exitMethod = "TELEPORT",
+	cutMode = "AUTO_KICK",
+	targetTraitsRaw = "Unique, Golden, Divine, Celestial",
+	cutTriggered = false,
 	unitGuid = "None (UI Attr)",
 	unitName = "Unknown",
 	liveTrait = "N/A",
@@ -55,7 +59,7 @@ local state = {
 	pendingConfirm = false,
 	alerts = 0,
 	pathStatus = "Checking...",
-	verdict = "v1.1 Ready: Exact paths mapped (1x=UseTokenFrame.trait_reroll_tokens__MOCK | 5x=UseItemFrame.star_remnant_limited).",
+	verdict = "v2.0 Ready: Event-driven multi-cut logic + target trait guard.",
 	logs = {},
 }
 
@@ -169,7 +173,7 @@ end
 local function addLog(tag, msg)
 	local line = string.format("[%s | %.2fs] %s", tag, os.clock() % 1000, tostring(msg))
 	state.logs[#state.logs + 1] = line
-	if #state.logs > 200 then
+	if #state.logs > 220 then
 		table.remove(state.logs, 1)
 	end
 	pcall(appendTextSafe, LOG_FILE, line)
@@ -180,7 +184,8 @@ local function persistStateNow()
 		rollbackActive = state.rollbackActive,
 		autoLoadOnTp = state.autoLoadOnTp,
 		loadDelaySec = state.loadDelaySec,
-		exitMethod = state.exitMethod,
+		cutMode = state.cutMode,
+		targetTraitsRaw = state.targetTraitsRaw,
 		unitGuid = state.unitGuid,
 		unitName = state.unitName,
 		openCount = state.openCount,
@@ -248,6 +253,20 @@ end
 	return false, tostring(errQ)
 end
 
+local function isDesiredTrait(traitName)
+	local current = string.lower(tostring(traitName or ""))
+	if current == "" or current == "n/a" or current == "no trait" then
+		return false
+	end
+	for item in string.gmatch(tostring(state.targetTraitsRaw or ""), "[^,]+") do
+		local cleaned = string.lower(string.match(item, "^%s*(.-)%s*$") or "")
+		if cleaned ~= "" and string.find(current, cleaned, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
 local function readRatioFromSlot(slot)
 	if not slot then
 		return nil
@@ -268,17 +287,6 @@ local function scanPathsAndEntity()
 	local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
 	local tr = pg and pg:FindFirstChild("TraitReroll")
 	local grid = tr and tr:FindFirstChild("grid")
-
-	local hasTraitEv = false
-	local hasTokEv = false
-	if ReplicatedStorage then
-		local ep = ReplicatedStorage:FindFirstChild("endpoints")
-		local s2c = ep and ep:FindFirstChild("server_to_client")
-		if s2c then
-			hasTraitEv = (s2c:FindFirstChild("unit_traits_changed") ~= nil)
-			hasTokEv = (s2c:FindFirstChild("token_trait_reroll_amount_changed") ~= nil)
-		end
-	end
 
 	local unitNameLbl = grid and grid:FindFirstChild("ReceiveUnit")
 		and grid.ReceiveUnit:FindFirstChild("CollectionUnitFrame")
@@ -381,10 +389,9 @@ local function refreshUI()
 	pcall(scanPathsAndEntity)
 	pcall(function()
 		ui.statusLabel.Text = string.format(
-			"v1.1 Lab | Active:%s | Open:%s (#%d) | Rolls:%d | AutoLoad:%s (%ds) | Alerts:%d",
+			"v2.0 Lab | Active:%s | Mode:%s | Rolls:%d | AutoLoad:%s (%ds) | Alerts:%d",
 			state.rollbackActive and "ON" or "OFF",
-			tostring(state.guiOpen),
-			state.openCount,
+			state.cutMode,
 			state.rollCountSinceArm,
 			state.autoLoadOnTp and "ON" or "OFF",
 			state.loadDelaySec,
@@ -405,29 +412,101 @@ local function refreshUI()
 		ui.boardBox.Text = table.concat({
 			string.format("Unit: %s | Paths: %s", tostring(state.unitName), state.pathStatus),
 			string.format("Now: [%s | 1x:%s | 5x:%s]  ||  Armed: [%s]", tostring(state.liveTrait), tostring(state.tok1x), tostring(state.tok5x), baseStr),
-			string.format("%s", state.verdict),
+			string.format("Keep: [%s] | %s", tostring(state.targetTraitsRaw), state.verdict),
 		}, "\n")
 
 		ui.activateBtn.Text = state.rollbackActive and "1. Rollback: ACTIVE" or "1. Activate Rollback"
 		ui.activateBtn.BackgroundColor3 = state.rollbackActive and C.warn or C.accent
 
+		ui.modeBtn.Text = "Mode: " .. state.cutMode
 		ui.autoLoadBtn.Text = state.autoLoadOnTp and "Auto-Load: ON" or "Auto-Load: OFF"
 		ui.autoLoadBtn.BackgroundColor3 = state.autoLoadOnTp and C.good or C.btn
 		ui.delayBtn.Text = string.format("LoadWait:%ds", state.loadDelaySec)
-		ui.modeBtn.Text = "Cut: " .. state.exitMethod
 
 		local view = {}
-		for i = math.max(1, #state.logs - 16), #state.logs do
+		for i = math.max(1, #state.logs - 14), #state.logs do
 			view[#view + 1] = state.logs[i]
 		end
 		ui.logBox.Text = (#view > 0) and table.concat(view, "\n") or "Ready."
 	end)
 end
 
+local function executeCutByStrategy(reasonTag)
+	if state.cutTriggered then
+		return
+	end
+	state.cutTriggered = true
+	state.pendingConfirm = true
+	state.confirmClock = os.clock()
+
+	if ui.targetBox then
+		state.targetTraitsRaw = tostring(ui.targetBox.Text or state.targetTraitsRaw)
+	end
+
+	local sinceRoll = state.lastRollClock and string.format("%.3fs", os.clock() - state.lastRollClock) or "0.000s"
+	local _, infoQ = armAutoLoadQueue()
+	addLog(
+		"CUT_EXEC",
+		string.format(
+			"%s | Mode=%s | SinceRoll=%s | Rolls=%d | Armed=[%s | 1x:%s | 5x:%s] -> Now=[%s | 1x:%s | 5x:%s] | %s",
+			reasonTag,
+			state.cutMode,
+			sinceRoll,
+			state.rollCountSinceArm,
+			state.armedEntity and tostring(state.armedEntity.trait) or "N/A",
+			state.armedEntity and tostring(state.armedEntity.tok1x) or "N/A",
+			state.armedEntity and tostring(state.armedEntity.tok5x) or "N/A",
+			tostring(state.liveTrait),
+			tostring(state.tok1x),
+			tostring(state.tok5x),
+			infoQ
+		)
+	)
+	persistStateNow()
+	refreshUI()
+
+	local lp = Players and Players.LocalPlayer
+	if state.cutMode == "AUTO_KICK" then
+		if lp then
+			pcall(function()
+				lp:Kick("RollInspector v2.0 AUTO_KICK")
+			end)
+		end
+	elseif state.cutMode == "AUTO_TP" then
+		if TeleportService and lp then
+			pcall(function()
+				TeleportService:Teleport(game.PlaceId, lp)
+			end)
+		end
+	elseif state.cutMode == "DOUBLE_TP_RACE" then
+		if TeleportService and lp then
+			pcall(function()
+				TeleportService:Teleport(game.PlaceId, lp)
+			end)
+			task.delay(0.05, function()
+				pcall(function()
+					TeleportService:Teleport(game.PlaceId, lp)
+				end)
+			end)
+		end
+	else
+		-- MANUAL_CONFIRM fallback executes TELEPORT
+		if TeleportService and lp then
+			pcall(function()
+				TeleportService:Teleport(game.PlaceId, lp)
+			end)
+		end
+	end
+end
+
 local function toggleActivateRollback()
 	pcall(scanPathsAndEntity)
+	if ui.targetBox then
+		state.targetTraitsRaw = tostring(ui.targetBox.Text or state.targetTraitsRaw)
+	end
 	if not state.rollbackActive then
 		state.rollbackActive = true
+		state.cutTriggered = false
 		state.pendingConfirm = false
 		state.rollCountSinceArm = 0
 		state.lastRollClock = nil
@@ -442,51 +521,25 @@ local function toggleActivateRollback()
 		}
 		local okQ, infoQ = armAutoLoadQueue()
 		state.verdict = string.format(
-			"ACTIVE (%s): Armed=[%s | 1x:%s | 5x:%s | Open#%d]. Roll manually, then Confirm.",
+			"ACTIVE [%s] (%s): Armed=[%s | 1x:%s | 5x:%s]. Roll now.",
+			state.cutMode,
 			infoQ,
 			state.armedEntity.trait,
 			state.armedEntity.tok1x,
-			state.armedEntity.tok5x,
-			state.openCount
+			state.armedEntity.tok5x
 		)
 		addLog("ACTIVATE", state.verdict .. " | queued=" .. tostring(okQ))
 		inspectEntityTransparency("ON_ACTIVATE")
 		persistStateNow()
 	else
 		state.rollbackActive = false
+		state.cutTriggered = false
 		state.pendingConfirm = false
 		state.verdict = "Rollback deactivated."
 		addLog("DEACTIVATE", state.verdict)
 		persistStateNow()
 	end
 	refreshUI()
-end
-
-local function executeSessionCut()
-	local lp = Players and Players.LocalPlayer
-	if state.exitMethod == "TELEPORT" then
-		if TeleportService and lp then
-			pcall(function()
-				TeleportService:Teleport(game.PlaceId, lp)
-			end)
-		end
-	elseif state.exitMethod == "KICK_TP" then
-		if TeleportService and lp then
-			task.spawn(function()
-				pcall(function()
-					TeleportService:Teleport(game.PlaceId, lp)
-				end)
-			end)
-			task.wait(0.02)
-			pcall(function()
-				lp:Kick("RollInspector v1.1 Confirm Rollback")
-			end)
-		end
-	elseif state.exitMethod == "SHUTDOWN" then
-		pcall(function()
-			game:Shutdown()
-		end)
-	end
 end
 
 local function confirmRollbackNow()
@@ -502,29 +555,39 @@ local function confirmRollbackNow()
 			armedAt = os.time(),
 		}
 	end
-	state.pendingConfirm = true
-	state.confirmClock = os.clock()
-	local sinceRoll = state.lastRollClock and string.format("%.2fs", os.clock() - state.lastRollClock) or "N/A"
-	local _, infoQ = armAutoLoadQueue()
+	executeCutByStrategy("MANUAL_CONFIRM")
+end
+
+local function handlePostRollEvent(sourceTag)
+	pcall(scanPathsAndEntity)
 	addLog(
-		"CONFIRM",
+		"ROLL_DELTA",
 		string.format(
-			"Confirm | SinceRoll=%s | Rolls=%d | Armed=[%s | 1x:%s | 5x:%s] -> Now=[%s | 1x:%s | 5x:%s] | %s | Cut=%s",
-			sinceRoll,
+			"[%s] #%d | Active=%s | Trait=%q | 1x=%s | 5x=%s",
+			sourceTag,
 			state.rollCountSinceArm,
-			tostring(state.armedEntity.trait),
-			tostring(state.armedEntity.tok1x),
-			tostring(state.armedEntity.tok5x),
-			tostring(state.liveTrait),
-			tostring(state.tok1x),
-			tostring(state.tok5x),
-			infoQ,
-			state.exitMethod
+			tostring(state.rollbackActive),
+			state.liveTrait,
+			state.tok1x,
+			state.tok5x
 		)
 	)
-	persistStateNow()
 	refreshUI()
-	executeSessionCut()
+
+	if not state.rollbackActive or state.cutMode == "MANUAL_CONFIRM" or state.cutTriggered then
+		return
+	end
+
+	if isDesiredTrait(state.liveTrait) then
+		state.rollbackActive = false
+		state.verdict = string.format("KEPT DESIRED TRAIT [%s]! Auto-cut skipped.", tostring(state.liveTrait))
+		addLog("TARGET_KEPT", state.verdict)
+		persistStateNow()
+		refreshUI()
+		return
+	end
+
+	executeCutByStrategy("AUTO_ON_" .. sourceTag)
 end
 
 local function evaluateReturnVerdict()
@@ -551,8 +614,13 @@ local function evaluateReturnVerdict()
 			nowTrait, now1x, now5x, preTrait, pre1x, pre5x
 		)
 	end
+
 	state.pendingConfirm = false
 	state.rollbackActive = false
+	state.cutTriggered = false
+	state.rollCountSinceArm = 0
+	state.lastRollClock = nil
+
 	addLog("RETURN_VERDICT", state.verdict)
 	inspectEntityTransparency("POST_RETURN")
 	persistStateNow()
@@ -570,7 +638,7 @@ local function bindWatchers()
 						return
 					end
 					task.defer(function()
-						task.wait(0.03)
+						task.wait(0.02)
 						pcall(scanPathsAndEntity)
 						addLog("S2C_TOKEN", string.format("Ev=%s | 1x=%s | 5x=%s", tostring(amount), tostring(state.tok1x), tostring(state.tok5x)))
 						refreshUI()
@@ -589,15 +657,7 @@ local function bindWatchers()
 					end
 					state.rollCountSinceArm += 1
 					state.lastRollClock = os.clock()
-					task.defer(function()
-						task.wait(0.05)
-						pcall(scanPathsAndEntity)
-						addLog(
-							"ROLL_DELTA",
-							string.format("#%d | Active=%s | Trait=%q | 1x=%s | 5x=%s", state.rollCountSinceArm, tostring(state.rollbackActive), state.liveTrait, state.tok1x, state.tok5x)
-						)
-						refreshUI()
-					end)
+					handlePostRollEvent("S2C_TRAIT")
 				end))
 			end
 		end
@@ -686,8 +746,8 @@ local function buildUI()
 
 	ui.main = Instance.new("Frame")
 	ui.main.Name = "Main"
-	ui.main.Size = UDim2.new(0, 620, 0, 465)
-	ui.main.Position = UDim2.new(0.5, -310, 0.5, -232)
+	ui.main.Size = UDim2.new(0, 640, 0, 495)
+	ui.main.Position = UDim2.new(0.5, -320, 0.5, -247)
 	ui.main.BackgroundColor3 = C.bg
 	ui.main.BorderSizePixel = 0
 	ui.main.Parent = ui.screenGui
@@ -708,7 +768,7 @@ local function buildUI()
 	title.Font = Enum.Font.GothamBold
 	title.TextSize = 14
 	title.TextXAlignment = Enum.TextXAlignment.Left
-	title.Text = "ROLL INSPECTOR & ROLLBACK LAB v1.1 (EXACT PATHS)"
+	title.Text = "ROLL INSPECTOR & ROLLBACK LAB v2.0 (EVENT MULTI-CUT)"
 	title.Parent = ui.dragBar
 
 	ui.closeBtn = Instance.new("TextButton")
@@ -752,7 +812,7 @@ local function buildUI()
 
 	local function makeBtn(label, x, y, w, bg)
 		local b = Instance.new("TextButton")
-		b.Size = UDim2.new(0, w, 0, 30)
+		b.Size = UDim2.new(0, w, 0, 28)
 		b.Position = UDim2.new(0, x, 0, y)
 		b.BackgroundColor3 = bg
 		b.BorderSizePixel = 0
@@ -765,18 +825,34 @@ local function buildUI()
 		return b
 	end
 
-	ui.activateBtn = makeBtn("1. Activate Rollback", 12, 148, 160, C.accent)
-	ui.confirmBtn = makeBtn("2. Confirm Rollback", 178, 148, 160, C.danger)
-	ui.inspectBtn = makeBtn("Inspect Entity", 344, 148, 124, C.btn)
-	ui.autoLoadBtn = makeBtn("Auto-Load: ON", 474, 148, 134, C.good)
+	ui.activateBtn = makeBtn("1. Activate Rollback", 12, 146, 156, C.accent)
+	ui.confirmBtn = makeBtn("2. Confirm Cut", 174, 146, 132, C.danger)
+	ui.modeBtn = makeBtn("Mode: AUTO_KICK", 312, 146, 166, C.btn)
+	ui.autoLoadBtn = makeBtn("Auto-Load: ON", 484, 146, 144, C.good)
 
-	ui.delayBtn = makeBtn("LoadWait:3s", 12, 184, 124, C.btn)
-	ui.modeBtn = makeBtn("Cut: TELEPORT", 142, 184, 142, C.btn)
-	ui.copyBtn = makeBtn("Copy v1.1 Inspector Report", 290, 184, 318, C.btn)
+	ui.targetBox = Instance.new("TextBox")
+	ui.targetBox.Size = UDim2.new(0, 294, 0, 28)
+	ui.targetBox.Position = UDim2.new(0, 12, 0, 180)
+	ui.targetBox.BackgroundColor3 = C.panel
+	ui.targetBox.BorderSizePixel = 0
+	ui.targetBox.TextColor3 = C.text
+	ui.targetBox.Font = Enum.Font.Code
+	ui.targetBox.TextSize = 11
+	ui.targetBox.TextXAlignment = Enum.TextXAlignment.Left
+	ui.targetBox.ClearTextOnFocus = false
+	ui.targetBox.Text = state.targetTraitsRaw
+	ui.targetBox.Parent = ui.main
+	Instance.new("UICorner", ui.targetBox).CornerRadius = UDim.new(0, 5)
+	local pTarget = Instance.new("UIPadding", ui.targetBox)
+	pTarget.PaddingLeft = UDim.new(0, 6)
+
+	ui.delayBtn = makeBtn("LoadWait:3s", 312, 180, 108, C.btn)
+	ui.inspectBtn = makeBtn("Inspect", 426, 180, 82, C.btn)
+	ui.copyBtn = makeBtn("Copy v2.0 Report", 514, 180, 114, C.btn)
 
 	ui.logBox = Instance.new("TextBox")
-	ui.logBox.Size = UDim2.new(1, -24, 0, 228)
-	ui.logBox.Position = UDim2.new(0, 12, 0, 220)
+	ui.logBox.Size = UDim2.new(1, -24, 0, 268)
+	ui.logBox.Position = UDim2.new(0, 12, 0, 215)
 	ui.logBox.BackgroundColor3 = C.panel
 	ui.logBox.BorderSizePixel = 0
 	ui.logBox.TextColor3 = C.text
@@ -800,6 +876,27 @@ local function bindEvents()
 	bindSafeClick(ui.confirmBtn, confirmRollbackNow)
 	bindSafeClick(ui.inspectBtn, function()
 		inspectEntityTransparency("MANUAL_INSPECT")
+		refreshUI()
+	end)
+
+	trackConn(ui.targetBox.FocusLost:Connect(function()
+		state.targetTraitsRaw = tostring(ui.targetBox.Text or "")
+		addLog("CONFIG", "Target traits -> " .. state.targetTraitsRaw)
+		persistStateNow()
+		refreshUI()
+	end))
+
+	bindSafeClick(ui.modeBtn, function()
+		local idx = 1
+		for i, m in ipairs(CUT_MODES) do
+			if m == state.cutMode then
+				idx = (i % #CUT_MODES) + 1
+				break
+			end
+		end
+		state.cutMode = CUT_MODES[idx]
+		addLog("CONFIG", "Cut mode -> " .. state.cutMode)
+		persistStateNow()
 		refreshUI()
 	end)
 
@@ -827,33 +924,18 @@ local function bindEvents()
 		refreshUI()
 	end)
 
-	local methods = { "TELEPORT", "KICK_TP", "SHUTDOWN" }
-	bindSafeClick(ui.modeBtn, function()
-		local idx = 1
-		for i, m in ipairs(methods) do
-			if m == state.exitMethod then
-				idx = (i % #methods) + 1
-				break
-			end
-		end
-		state.exitMethod = methods[idx]
-		addLog("CONFIG", "Cut mode -> " .. state.exitMethod)
-		persistStateNow()
-		refreshUI()
-	end)
-
 	bindSafeClick(ui.copyBtn, function()
 		pcall(scanPathsAndEntity)
 		local diskLog = readTextSafe(LOG_FILE) or table.concat(state.logs, "\n")
 		local header = {
-			"=== ROLL INSPECTOR & ROLLBACK LAB v1.1 REPORT ===",
+			"=== ROLL INSPECTOR & ROLLBACK LAB v2.0 REPORT ===",
 			ui.statusLabel.Text,
 			ui.boardBox.Text,
 			"--- LOGS ---",
 		}
 		local full = table.concat(header, "\n") .. "\n" .. diskLog
 		local ok = setClipboardSafe(full)
-		addLog("EXPORT", ok and "Copied v1.1 report to clipboard." or "Clipboard unavailable.")
+		addLog("EXPORT", ok and "Copied v2.0 report to clipboard." or "Clipboard unavailable.")
 		refreshUI()
 	end)
 
@@ -924,8 +1006,14 @@ task.defer(function()
 		if tonumber(saved.loadDelaySec) then
 			state.loadDelaySec = tonumber(saved.loadDelaySec)
 		end
-		if type(saved.exitMethod) == "string" then
-			state.exitMethod = saved.exitMethod
+		if type(saved.cutMode) == "string" then
+			state.cutMode = saved.cutMode
+		end
+		if type(saved.targetTraitsRaw) == "string" then
+			state.targetTraitsRaw = saved.targetTraitsRaw
+			if ui.targetBox then
+				ui.targetBox.Text = state.targetTraitsRaw
+			end
 		end
 		if tonumber(saved.alerts) then
 			state.alerts = tonumber(saved.alerts)
@@ -942,19 +1030,19 @@ task.defer(function()
 	if prevLogRaw then
 		for line in string.gmatch(prevLogRaw, "[^\r\n]+") do
 			state.logs[#state.logs + 1] = line
-			if #state.logs > 200 then
+			if #state.logs > 220 then
 				table.remove(state.logs, 1)
 			end
 		end
 	end
 
 	local okQ, infoQ = armAutoLoadQueue()
-	addLog("BOOT", string.format("v1.1 started | runner=%s | %s (ok=%s)", tostring(savedRunner), infoQ, tostring(okQ)))
-	inspectEntityTransparency("ON_BOOT")
+	addLog("BOOT", string.format("v2.0 started | runner=%s | %s (ok=%s)", tostring(savedRunner), infoQ, tostring(okQ)))
 
 	if type(saved) == "table" and saved.pendingConfirm then
 		evaluateReturnVerdict()
 	else
+		inspectEntityTransparency("ON_BOOT")
 		persistStateNow()
 	end
 
